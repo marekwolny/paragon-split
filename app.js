@@ -117,12 +117,10 @@ async function renderAuth(user) {
 
 // ---------- landing: wlasne rachunki spoza grup ----------
 // Lista z urzadzenia (dziala bez logowania) + z konta (na kazdym urzadzeniu po zalogowaniu).
-const BILL_DAYS = 14; // tyle trzymamy rachunki bez grupy
 function myBills() {
   try {
     const v = JSON.parse(localStorage.getItem('myBills') || '[]');
-    const since = Date.now() - BILL_DAYS * 864e5;
-    return Array.isArray(v) ? v.filter(b => b && b.id && new Date(b.created_at).getTime() > since) : [];
+    return Array.isArray(v) ? v.filter(b => b && b.id) : []; // skasowane znikaja przy probie otwarcia
   } catch { return []; }
 }
 function saveMyBills(list) {
@@ -139,13 +137,13 @@ async function renderMyBills() {
   const seen = new Set(remote.map(b => b.id));
   const all = [...remote, ...myBills().filter(b => !seen.has(b.id))]
     .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  $('my-bills-box').classList.toggle('hidden', !all.length);
-  box.innerHTML = '';
+  box.innerHTML = all.length ? '' : '<p class="muted small">' + t('Brak rachunków — utwórz pierwszy powyżej. Starszy rachunek pojawi się tu, gdy otworzysz jego link.') + '</p>';
   for (const b of all) {
     const a = document.createElement('a');
     a.className = 'group-link';
     a.href = 'index.html?s=' + b.id;
-    a.textContent = '🧾 ' + (b.name || 'Rachunek') + ' · ' + new Date(b.created_at).toLocaleDateString('pl-PL', { day: 'numeric', month: 'short' });
+    a.textContent = '🧾 ' + (b.name || 'Rachunek') + ' · ' + new Date(b.created_at).toLocaleDateString('pl-PL', { day: 'numeric', month: 'short' })
+      + (b.visited ? t(' (otwarty z linku)') : '');
     box.appendChild(a);
   }
 }
@@ -233,6 +231,10 @@ async function loadAll() {
   const mineBills = myBills();
   const known = mineBills.find(x => x.id === sessionId);
   if (known && known.name !== session.name) { known.name = session.name; saveMyBills(mineBills); }
+  // rachunek otwarty z linku tez zapamietujemy — inaczej do starszych nie da sie wrocic
+  if (!known && !session.group_id) {
+    saveMyBills([{ id: sessionId, name: session.name, created_at: session.created_at, visited: true }, ...mineBills]);
+  }
 
   const back = $('group-backlink');
   if (back && session.group_id) {
