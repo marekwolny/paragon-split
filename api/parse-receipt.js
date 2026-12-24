@@ -2,6 +2,13 @@
 // Dostep: wlasny klucz uzytkownika (userKey) LUB zalogowany user z whitelisty (klucz z env)
 const SUPA_URL = 'https://glclenuamkgzizcfyuus.supabase.co';
 const SUPA_ANON = 'sb_publishable_WdzmE1U3h3a_S837L8OePg_Bnogeb3w'; // klucz publiczny (nie sekret)
+// liczba dodatnia z odpowiedzi AI; przyjmuje tez zapis "2,5" i "1 234,50"
+function num(v) {
+  let s = String(v === null || v === undefined ? '' : v).replace(/\s/g, '');
+  if (s.indexOf(',') !== -1) s = s.replace(/\./g, '').replace(',', '.');
+  const n = Number(s);
+  return n > 0 && isFinite(n) ? n : 0;
+}
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -38,8 +45,9 @@ export default async function handler(req, res) {
     'Dla KAZDEJ pozycji podaj:',
     '- name: nazwa DOKLADNIE tak, jak jest wydrukowana na paragonie (zachowaj oryginalny jezyk i pisownie; popraw tylko oczywiste bledy odczytu OCR, np. brakujaca litere). NIE tlumacz tego pola.',
     '- name_pl: ta sama pozycja przetlumaczona na jezyk polski, krotko i naturalnie (np. "Birra Korca" -> "Piwo Korca", "Tave kosi" -> "Zapiekanka jagnieca z jogurtem"). Jesli nazwa juz jest po polsku, powtorz ja bez zmian.',
-    '- qty: ilosc sztuk jako liczba (przy "4x Piwo" qty=4).',
-    '- unit_price: cena za JEDNA sztuke jako liczba; jesli na paragonie jest tylko cena laczna pozycji, podziel ja przez qty.',
+    '- qty: ilosc DOKLADNIE jak na paragonie, takze ulamkowa (przy "4x Piwo" qty=4, przy "2,5 x 12,00" qty=2.5, przy "0,350 kg" qty=0.35). NIGDY nie zaokraglaj.',
+    '- unit_price: cena jednostkowa wydrukowana na paragonie jako liczba; jesli jej nie ma, null.',
+    '- line_total: kwota KONCOWA calej pozycji przepisana z paragonu (zwykle przy prawej krawedzi). NIE licz jej samodzielnie, przepisz wydrukowana. Jesli bezposrednio pod pozycja jest jej wlasny rabat, podaj kwote po rabacie. Jesli kwoty pozycji nie widac, null.',
     '',
     'Podaj tez:',
     '- merchant: nazwa lokalu/sklepu z naglowka paragonu (bez formy prawnej typu Sp. z o.o., sh.p.k., Ltd; bez adresu). Jesli nie widac, pusty string.',
@@ -47,7 +55,7 @@ export default async function handler(req, res) {
     '- currency: 3-literowy kod ISO waluty widocznej na paragonie (np. PLN, EUR, ALL, HRK). Jesli nie da sie ustalic, pusty string.',
     '',
     'Zwroc czysty JSON, bez komentarzy:',
-    '{"merchant":"...","category":"jedzenie","currency":"ALL","items":[{"name":"Birra Korca","name_pl":"Piwo Korca","qty":2,"unit_price":250}]}',
+    '{"merchant":"...","category":"jedzenie","currency":"ALL","items":[{"name":"Birra Korca","name_pl":"Piwo Korca","qty":2.5,"unit_price":250,"line_total":625}]}',
     'Jesli to nie jest paragon, zwroc {"merchant":"","category":"inne","currency":"","items":[]}.'
   ].join('\n');
   const payload = JSON.stringify({
@@ -90,12 +98,18 @@ export default async function handler(req, res) {
     const items = (parsed.items || []).map(function(it) {
       const orig = String(it.name || '').slice(0, 120).trim();
       const pl = String(it.name_pl || '').slice(0, 120).trim();
-      return {
-        name: orig,
-        name_pl: pl || orig,
-        qty: Math.max(1, Math.round(Number(it.qty) || 1)),
-        unit_price: Math.max(0, Number(it.unit_price) || 0)
-      };
+      let qty = num(it.qty) || 1;
+      let shown = pl || orig;
+      // Wiazaca jest kwota wydrukowana przy pozycji, a nie iloczyn ilosc x cena:
+      // cena jednostkowa jest z niej wyliczana, wiec qty * unit_price zawsze ja odtwarza.
+      const total = num(it.line_total) || qty * num(it.unit_price);
+      // baza nie przyjmuje ilosci ponizej 1 (greatest(1, ...)), wiec np. 0,35 kg
+      // zapisujemy jako 1 x kwota pozycji, a wage dopisujemy do nazwy
+      if (qty < 1) {
+        shown += ' (' + String(qty).replace('.', ',') + ')';
+        qty = 1;
+      }
+      return { name: orig, name_pl: shown, qty: qty, unit_price: total / qty };
     }).filter(function(it) { return it.name; });
     const CATS = ['jedzenie', 'transport', 'nocleg', 'rozrywka', 'zakupy', 'inne'];
     const cat = String(parsed.category || '').toLowerCase().trim();

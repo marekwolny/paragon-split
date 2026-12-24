@@ -117,6 +117,11 @@ export async function myGroups(userId) {
   return arr(data);
 }
 
+// rachunki spoza grup utworzone na tym koncie; bez my-sessions.sql zostaje lista z urzadzenia
+export async function mySessions() {
+  return arr(await call('list_my_sessions', {}, async () => []));
+}
+
 // ---------- grupy ----------
 
 export function createGroup(name, ownerId) {

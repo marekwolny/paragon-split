@@ -78,6 +78,7 @@ async function init() {
 async function createSession(groupId) {
   try {
     const s = await api.createSession({ groupId: groupId || null });
+    if (!groupId) saveMyBills([{ id: s.id, name: s.name, created_at: s.created_at || new Date().toISOString() }, ...myBills()]);
     location.search = '?s=' + s.id;
   } catch (e) { toast('Błąd: ' + e.message); }
 }
@@ -111,6 +112,42 @@ async function renderAuth(user) {
   if (user) $('auth-email').textContent = '👤 ' + (user.email || 'zalogowano');
   if (user) showAdminLink();
   renderGroupsList();
+  renderMyBills();
+}
+
+// ---------- landing: wlasne rachunki spoza grup ----------
+// Lista z urzadzenia (dziala bez logowania) + z konta (na kazdym urzadzeniu po zalogowaniu).
+const BILL_DAYS = 14; // tyle trzymamy rachunki bez grupy
+function myBills() {
+  try {
+    const v = JSON.parse(localStorage.getItem('myBills') || '[]');
+    const since = Date.now() - BILL_DAYS * 864e5;
+    return Array.isArray(v) ? v.filter(b => b && b.id && new Date(b.created_at).getTime() > since) : [];
+  } catch { return []; }
+}
+function saveMyBills(list) {
+  try { localStorage.setItem('myBills', JSON.stringify(list.slice(0, 50))); } catch { /* tryb prywatny */ }
+}
+
+let billsSeq = 0;
+async function renderMyBills() {
+  const box = $('my-bills-list');
+  if (!box) return;
+  const seq = ++billsSeq;
+  const remote = currentUser ? await api.mySessions().catch(() => []) : [];
+  if (seq !== billsSeq) return;
+  const seen = new Set(remote.map(b => b.id));
+  const all = [...remote, ...myBills().filter(b => !seen.has(b.id))]
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  $('my-bills-box').classList.toggle('hidden', !all.length);
+  box.innerHTML = '';
+  for (const b of all) {
+    const a = document.createElement('a');
+    a.className = 'group-link';
+    a.href = 'index.html?s=' + b.id;
+    a.textContent = '🧾 ' + (b.name || 'Rachunek') + ' · ' + new Date(b.created_at).toLocaleDateString('pl-PL', { day: 'numeric', month: 'short' });
+    box.appendChild(a);
+  }
 }
 
 // link do panelu widoczny tylko dla kont z tabeli `admins` — o tym, kto nim jest,
@@ -180,12 +217,22 @@ async function createGroup() {
 async function loadAll() {
   let b;
   try { b = await api.loadSessionBundle(sessionId); }
-  catch { toast('Nie znaleziono sesji'); return; }
+  catch (e) {
+    // skasowany rachunek znika z listy na urzadzeniu; blad sieci jej nie rusza
+    if (e.message === 'Nie znaleziono sesji') saveMyBills(myBills().filter(x => x.id !== sessionId));
+    toast('Nie znaleziono sesji');
+    return;
+  }
   session = b.session;
   people = b.people;
   items = b.items;
   assignments = b.assignments;
   payments = b.payments;
+
+  // nazwa na liscie „Twoje rachunki" ma nadazac za zmianami (AI wpisuje nazwe lokalu)
+  const mineBills = myBills();
+  const known = mineBills.find(x => x.id === sessionId);
+  if (known && known.name !== session.name) { known.name = session.name; saveMyBills(mineBills); }
 
   const back = $('group-backlink');
   if (back && session.group_id) {
@@ -483,15 +530,27 @@ async function removeItem(id) {
   catch (e) { toast('Błąd: ' + e.message); }
 }
 
-const saveItem = debounce(async (id, patch) => {
-  try { await api.updateItem(id, patch); api.announce(chan); }
-  catch (e) { toast('Błąd: ' + e.message); }
-}, 500);
+// Osobny licznik na kazda pozycje, a zmiany kilku pol sa laczone. Przy jednym wspolnym
+// liczniku szybka edycja ilosci, a zaraz potem ceny, gubila te pierwsza zmiane.
+const itemEdits = {}; // item_id -> { patch, timer }
+function saveItem(id, patch) {
+  const e = itemEdits[id] || (itemEdits[id] = { patch: {} });
+  Object.assign(e.patch, patch);
+  const local = items.find(x => x.id === id);
+  if (local) Object.assign(local, patch);
+  renderSummary(); // podsumowanie od razu, bez przebudowy listy (zeby nie zabrac kursora)
+  clearTimeout(e.timer);
+  e.timer = setTimeout(async () => {
+    delete itemEdits[id];
+    try { await api.updateItem(id, e.patch); api.announce(chan); }
+    catch (err) { toast('Błąd: ' + err.message); }
+  }, 500);
+}
 
 // "4x Piwo" -> 4 osobne pozycje po 1 szt.
 async function splitItem(item) {
-  const qty = Math.round(item.qty);
-  if (qty < 2) return;
+  const qty = Number(item.qty);
+  if (!Number.isInteger(qty) || qty < 2) return; // 2,5 porcji nie da sie rozbic na sztuki bez zmiany kwoty
   const rows = [];
   for (let k = 0; k < qty - 1; k++) {
     rows.push({ name: item.name, orig_name: item.orig_name, qty: 1, unit_price: item.unit_price, position: item.position });
@@ -544,10 +603,14 @@ async function togglePayer(personId) {
   catch (e) { toast('Błąd: ' + e.message); }
 }
 
-const savePayment = debounce(async (personId, amount) => {
-  try { await api.setPayment(sessionId, personId, amount); synced(); }
-  catch (e) { toast('Błąd: ' + e.message); }
-}, 600);
+const paymentTimers = {}; // person_id -> timer; osobno, zeby edycja dwoch wplat pod rzad nie zgubila pierwszej
+function savePayment(personId, amount) {
+  clearTimeout(paymentTimers[personId]);
+  paymentTimers[personId] = setTimeout(async () => {
+    try { await api.setPayment(sessionId, personId, amount); synced(); }
+    catch (e) { toast('Błąd: ' + e.message); }
+  }, 600);
+}
 
 // ---------- klucz AI (wlasny klucz Gemini per urzadzenie) ----------
 function setupAiKey() {
@@ -784,7 +847,8 @@ function renderItems() {
   for (const item of items) {
     const itemAssignments = assignments.filter(a => a.item_id === item.id);
     const totalSh = itemAssignments.reduce((s, a) => s + (a.shares || 1), 0);
-    const q = Math.max(1, Math.round(item.qty));
+    // przy ilosci ulamkowej (2,5) udzialy sa calkowite, wiec wystarczy, ze ktokolwiek jest przypisany
+    const q = Number.isInteger(Number(item.qty)) ? Number(item.qty) : 1;
     // zielony dopiero gdy udzialy pokrywaja liczbe sztuk (przy 1 szt. wystarczy ktokolwiek)
     let state = ' unassigned';
     if (itemAssignments.length) state = (q > 1 && totalSh < q) ? ' partial' : ' done';
@@ -810,16 +874,25 @@ function renderItems() {
     mid.className = 'item-mid';
 
     const iQty = mkInput('number', item.qty, 'i-qty');
-    iQty.min = 1; iQty.step = 1;
-    iQty.oninput = () => saveItem(item.id, { qty: Math.max(1, Math.round(Number(iQty.value) || 1)) });
+    iQty.min = 1; iQty.step = 'any'; iQty.inputMode = 'decimal';
+    iQty.oninput = () => {
+      item.qty = Math.max(1, Number(iQty.value) || 1);
+      showTotal();
+      saveItem(item.id, { qty: item.qty });
+    };
 
     const x = document.createElement('span');
     x.className = 'muted';
     x.textContent = '×';
 
-    const iPrice = mkInput('number', item.unit_price, 'i-price');
-    iPrice.min = 0; iPrice.step = 0.01; iPrice.inputMode = 'decimal';
-    iPrice.oninput = () => saveItem(item.id, { unit_price: Math.max(0, Number(iPrice.value) || 0) });
+    // w bazie cena bywa niezaokraglona (kwota z paragonu / ilosc) — zaokraglamy tylko to, co widac
+    const iPrice = mkInput('number', Math.round(item.unit_price * 100) / 100, 'i-price');
+    iPrice.min = 0; iPrice.step = 'any'; iPrice.inputMode = 'decimal';
+    iPrice.oninput = () => {
+      item.unit_price = Math.max(0, Number(iPrice.value) || 0);
+      showTotal();
+      saveItem(item.id, { unit_price: item.unit_price });
+    };
 
     const eq = document.createElement('span');
     eq.className = 'muted';
@@ -827,7 +900,8 @@ function renderItems() {
 
     const total = document.createElement('span');
     total.className = 'item-total';
-    total.textContent = fmtC(item.qty * item.unit_price);
+    const showTotal = () => { total.textContent = fmtC(item.qty * item.unit_price); };
+    showTotal();
 
     mid.append(iQty, x, iPrice, eq, total);
 
@@ -849,10 +923,10 @@ function renderItems() {
         actions.appendChild(plus);
       }
     }
-    if (Math.round(item.qty) > 1) {
+    if (q > 1) {
       const split = document.createElement('button');
       split.className = 'btn-split';
-      split.textContent = `${t('Rozdziel na')} ${Math.round(item.qty)} × 1 ${t('szt.')}`;
+      split.textContent = `${t('Rozdziel na')} ${q} × 1 ${t('szt.')}`;
       split.onclick = () => splitItem(item);
       actions.appendChild(split);
     }
@@ -1104,7 +1178,7 @@ function renderSettlement(tot) {
     const info = document.createElement('p');
     info.className = 'warn';
     info.textContent = diff > 0
-      ? `⚠️ Wyłożono ${fmtC(paidTotal)}, a rachunek to ${fmtC(tot.billTotal)} — brakuje ${fmtC(diff)}.`
+      ? `⚠️ Wyłożono ${fmtC(paidTotal)}, a rachunek to ${fmtC(tot.billTotal)} — o ${fmtC(diff)} za dużo.`
       : `⚠️ Wyłożono ${fmtC(paidTotal)}, a rachunek to ${fmtC(tot.billTotal)} — o ${fmtC(-diff)} za mało.`;
     box.appendChild(info);
 
