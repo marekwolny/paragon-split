@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>ParagonSplit — podziel rachunek</title>
-<meta name="theme-color" content="#4f46e5">
+<meta name="theme-color" content="#4a36d9">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -26,6 +26,26 @@
 
 <!-- EKRAN STARTOWY -->
 <main id="view-landing" class="hidden">
+  <div class="card center">
+    <p class="muted small">Szybki pojedynczy rachunek bez grupy i logowania:</p>
+    <button id="btn-new" class="btn-primary">➕ Nowy rachunek</button>
+    <p class="muted small">Rachunki bez grupy są przechowywane 14 dni.</p>
+  </div>
+
+  <div class="card" id="my-bills-box">
+    <h2>🧾 Twoje rachunki</h2>
+    <div id="my-bills-list"></div>
+  </div>
+
+  <div class="card" id="groups-box">
+    <h2>🏕️ Grupy wyjazdowe</h2>
+    <div id="groups-list"></div>
+    <div class="row">
+      <input type="text" id="group-name" placeholder="Nazwa wyjazdu, np. Chorwacja 2026" maxlength="60">
+      <button id="btn-new-group" class="btn-small">Utwórz</button>
+    </div>
+  </div>
+
   <div class="card" id="auth-box">
     <div id="auth-logged-out">
       <p class="muted small">Zaloguj się, aby tworzyć grupy wyjazdowe (dołączanie przez link nie wymaga konta).</p>
@@ -38,26 +58,6 @@
       </div>
     </div>
   </div>
-
-  <div class="card" id="groups-box">
-    <h2>🏕️ Grupy wyjazdowe</h2>
-    <div id="groups-list"></div>
-    <div class="row">
-      <input type="text" id="group-name" placeholder="Nazwa wyjazdu, np. Chorwacja 2026" maxlength="60">
-      <button id="btn-new-group" class="btn-small">Utwórz</button>
-    </div>
-  </div>
-
-  <div class="card center">
-    <p class="muted small">Szybki pojedynczy rachunek bez grupy i logowania:</p>
-    <button id="btn-new" class="btn-primary">➕ Nowy rachunek</button>
-    <p class="muted small">Rachunki bez grupy są przechowywane 14 dni.</p>
-  </div>
-
-  <div class="card" id="my-bills-box">
-    <h2>🧾 Twoje rachunki</h2>
-    <div id="my-bills-list"></div>
-  </div>
 </main>
 
 <!-- EKRAN SESJI -->
@@ -66,7 +66,7 @@
   <div id="group-backlink" class="hidden"><a href="#" id="group-back-a">← wróć do grupy</a></div>
 
   <section class="card">
-    <h2>1. Paragon</h2>
+    <h2>Paragon</h2>
     <input type="text" id="session-name" placeholder="Nazwa rachunku, np. Taverna Kujtimi" maxlength="60">
     <label class="upload-label" for="file-input">
       📷 Zrób zdjęcie / wybierz plik
@@ -103,7 +103,7 @@
   </section>
 
   <section class="card">
-    <h2>2. Osoby</h2>
+    <h2>Osoby</h2>
     <div id="people-list" class="chips"></div>
     <div class="row">
       <input type="text" id="person-name" placeholder="Imię" maxlength="30">
@@ -112,7 +112,7 @@
   </section>
 
   <section class="card">
-    <h2>3. Pozycje</h2>
+    <h2>Pozycje</h2>
     <div id="person-pick" class="hidden" role="group" aria-label="Osoby"></div>
     <p id="assign-hint" class="muted small hidden"></p>
     <div id="items-list"></div>
@@ -123,27 +123,29 @@
   </section>
 
   <section class="card">
-    <h2>4. Napiwek</h2>
+    <h2>Napiwek</h2>
     <div class="row">
       <input type="text" id="tip-input" placeholder="0,00" inputmode="decimal"> <span id="tip-cur">zł</span>
     </div>
+    <div id="tip-more" class="hidden">
     <div class="row tip-modes">
       <button id="tip-prop" class="btn-toggle">Proporcjonalnie</button>
       <button id="tip-equal" class="btn-toggle">Po równo</button>
     </div>
     <p id="tip-who" class="muted small hidden"></p>
-    <p class="muted small">Kto wyłożył napiwek? <span class="muted">— można zaznaczyć kilka osób, kwota dzieli się między nie po równo. Jeśli ktoś ma wpisaną wpłatę w sekcji 5, przyjmujemy, że napiwek już w niej jest.</span></p>
+    <p class="muted small">Kto wyłożył napiwek? <span class="muted">— można zaznaczyć kilka osób, kwota dzieli się między nie po równo. Jeśli ktoś ma wpisaną wpłatę niżej, przyjmujemy, że napiwek już w niej jest.</span></p>
     <div id="tip-payers" class="chips"></div>
+    </div>
   </section>
 
   <section class="card">
-    <h2>5. Kto zapłacił? <span class="muted small">— dotknij imienia, kwotę można poprawić</span></h2>
+    <h2>Kto zapłacił? <span class="muted small">— dotknij imienia, kwotę można poprawić</span></h2>
     <div id="payer-chips" class="chips"></div>
     <div id="payer-rows"></div>
   </section>
 
   <section class="card">
-    <h2>6. Podsumowanie <span class="muted small">— dotknij osoby, by zobaczyć jej pozycje</span></h2>
+    <h2>Podsumowanie <span class="muted small">— dotknij osoby, by zobaczyć jej pozycje</span></h2>
     <div id="summary"></div>
     <div id="settlement"></div>
     <div class="row summary-actions">

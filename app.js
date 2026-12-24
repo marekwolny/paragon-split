@@ -363,6 +363,7 @@ function bindUI() {
   aiBtn.title = 'Ustaw własny klucz Gemini do analizy paragonów';
   aiBtn.onclick = setupAiKey;
   $('receipt-thumbs').insertAdjacentElement('afterend', aiBtn);
+  addEngineSelect(aiBtn);
 
   $('currency').addEventListener('change', async (e) => {
     let c = e.target.value;
@@ -775,6 +776,25 @@ function togglePayer(personId) {
   }
 }
 
+// ---------- wybor silnika AI ----------
+const ENGINES = { auto: 'AI: automatycznie', gemini: 'AI: tylko Gemini', deepseek: 'AI: tylko DeepSeek' };
+function aiEngine() {
+  const v = localStorage.getItem('aiEngine');
+  return ENGINES[v] ? v : 'auto';
+}
+// widoczne tylko dla administratorow; o tym, kto moze uzyc DeepSeeka, i tak decyduje serwer
+async function addEngineSelect(after) {
+  const { data } = await db.rpc('is_admin');
+  if (!data) return;
+  const sel = document.createElement('select');
+  sel.id = 'ai-engine';
+  sel.setAttribute('aria-label', 'Silnik AI');
+  for (const [v, label] of Object.entries(ENGINES)) sel.add(new Option(t(label), v));
+  sel.value = aiEngine();
+  sel.onchange = () => localStorage.setItem('aiEngine', sel.value);
+  after.insertAdjacentElement('afterend', sel);
+}
+
 // ---------- klucz AI (wlasny klucz Gemini per urzadzenie) ----------
 function setupAiKey() {
   const cur = localStorage.getItem('geminiKey') || '';
@@ -848,7 +868,7 @@ async function analyzePhoto() {
     const r = await fetch('/api/parse-receipt', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ image: lastPhoto.base64, mimeType: 'image/jpeg', userKey }),
+      body: JSON.stringify({ image: lastPhoto.base64, mimeType: 'image/jpeg', userKey, engine: aiEngine() }),
     });
     const data = await r.json().catch(() => ({}));
     if (r.status === 403 && data.needKey) {
@@ -881,7 +901,7 @@ async function analyzePhoto() {
     await api.addItems(sessionId, rows);
 
     const extra = await applyReceiptMeta(data, hadItems);
-    status.textContent = `✅ Rozpoznano ${parsed.length} pozycji — sprawdź i popraw w razie potrzeby.` + extra;
+    status.textContent = `✅ ${data.engine === 'deepseek' ? 'DeepSeek' : 'Gemini'}: rozpoznano ${parsed.length} pozycji — sprawdź i popraw w razie potrzeby.` + extra;
     api.announce(chan);
     await loadAll();
     if (!pending) { applyOps(rebalanceOps(autos), true, true); render(); }
@@ -1249,6 +1269,7 @@ function renderTip() {
     }
   }
 
+  $('tip-more').classList.toggle('hidden', !(Number(session.tip) > 0));
   const box = $('tip-payers');
   if (!box) return;
   box.innerHTML = '';
@@ -1459,7 +1480,7 @@ function renderSettlement(tot) {
       const btn = document.createElement('button');
       btn.className = 'btn-small';
       btn.textContent = `➕ ${t('Dopisz różnicę do napiwku')} (${fmtC(diff)})`;
-      btn.title = t('Jeśli to nie napiwek, tylko pominięta pozycja — dodaj ją w sekcji 3.');
+      btn.title = t('Jeśli to nie napiwek, tylko pominięta pozycja — dodaj ją do pozycji.');
       btn.onclick = async () => {
         const newTip = Math.round(((Number(session.tip) || 0) + diff) * 100) / 100;
         try {
