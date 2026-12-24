@@ -1,5 +1,6 @@
 import * as api from './data.js';
 import { db, SUPABASE_URL } from './data.js';
+import { changeShares, tapShares, isEven, byPieces, sumShares, splitCents } from './split.js';
 
 // ---------- stan ----------
 let chan = null; // kanal do rozglaszania zmian innym urzadzeniom
@@ -9,7 +10,9 @@ let people = [];
 let items = [];
 let assignments = []; // {item_id, person_id, shares}
 let payments = []; // {session_id, person_id, amount}
-let renderPending = false;
+let curId = null;  // osoba wybrana nad lista pozycji
+let editId = null; // pozycja z otwarta edycja
+let openId = null; // pozycja z otwarta zmiana sztuk
 let lastPhoto = null; // {base64, stored} - ostatnie zdjecie do ponownej analizy bez wybierania pliku
 
 const $ = (id) => document.getElementById(id);
@@ -221,6 +224,8 @@ async function loadAll() {
     toast('Nie znaleziono sesji');
     return;
   }
+  // w kolejce sa jeszcze nasze zapisy: ten odczyt jest starszy niz ekran, nowy pojdzie po oproznieniu kolejki
+  if (pending) return;
   session = b.session;
   people = b.people;
   items = b.items;
@@ -332,7 +337,8 @@ function bindUI() {
   $('btn-add-person').onclick = addPerson;
   $('person-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') addPerson(); });
   $('btn-add-item').onclick = addItemManual;
-  $('btn-all-assign').onclick = assignEveryoneToEverything;
+  $('btn-all-assign').onclick = assignRest;
+  bindSplitUI();
   $('file-input').addEventListener('change', onPhoto);
   $('session-name').addEventListener('input', debounce(async (e) => {
     const name = e.target.value.trim() || 'Rachunek';
@@ -344,11 +350,6 @@ function bindUI() {
   $('category').addEventListener('change', async (e) => {
     await api.updateSession(sessionId, { category: e.target.value }).catch(err => toast('Błąd: ' + err.message));
     api.announce(chan);
-  });
-  $('tip-input').addEventListener('change', async (e) => {
-    const tip = Math.max(0, parseFloat(String(e.target.value).replace(',', '.')) || 0);
-    await api.updateSession(sessionId, { tip }).catch(err => toast('Błąd: ' + err.message));
-    synced();
   });
   $('tip-prop').onclick = () => setTipMode('proportional');
   $('tip-equal').onclick = () => setTipMode('equal');
@@ -362,6 +363,7 @@ function bindUI() {
   aiBtn.title = 'Ustaw własny klucz Gemini do analizy paragonów';
   aiBtn.onclick = setupAiKey;
   $('receipt-thumbs').insertAdjacentElement('afterend', aiBtn);
+  addEngineSelect(aiBtn);
 
   $('currency').addEventListener('change', async (e) => {
     let c = e.target.value;
@@ -520,33 +522,193 @@ async function removePerson(id) {
 }
 
 // ---------- pozycje ----------
-async function addItemManual() {
-  try {
-    await api.addItems(sessionId, [{ name: t('Nowa pozycja'), qty: 1, unit_price: 0, position: items.length }]);
-    synced();
-  } catch (e) { toast('Błąd: ' + e.message); }
+let tmpSeq = 0;
+function addItemManual() {
+  const id = 'tmp' + (++tmpSeq);
+  editId = id;
+  openId = null;
+  const row = { name: t('Nowa pozycja'), qty: 1, unit_price: 0, position: items.length };
+  perform(t('Dodano pozycję'), [{ k: 'x', id, row, as: [], from: false, to: true }]);
 }
 
-async function removeItem(id) {
-  try { await api.deleteItem(id); synced(); }
-  catch (e) { toast('Błąd: ' + e.message); }
+function removeItem(id) {
+  const item = itemById(id);
+  if (!item) return;
+  editId = openId = null;
+  perform(t('Usunięto') + ': ' + item.name, [{ k: 'x', id, from: true, to: false }]);
 }
 
-// Osobny licznik na kazda pozycje, a zmiany kilku pol sa laczone. Przy jednym wspolnym
-// liczniku szybka edycja ilosci, a zaraz potem ceny, gubila te pierwsza zmiane.
-const itemEdits = {}; // item_id -> { patch, timer }
-function saveItem(id, patch) {
-  const e = itemEdits[id] || (itemEdits[id] = { patch: {} });
-  Object.assign(e.patch, patch);
-  const local = items.find(x => x.id === id);
-  if (local) Object.assign(local, patch);
-  renderSummary(); // podsumowanie od razu, bez przebudowy listy (zeby nie zabrac kursora)
-  clearTimeout(e.timer);
-  e.timer = setTimeout(async () => {
-    delete itemEdits[id];
-    try { await api.updateItem(id, e.patch); api.announce(chan); }
-    catch (err) { toast('Błąd: ' + err.message); }
-  }, 500);
+// ---------- zmiany z mozliwoscia cofniecia ----------
+// Kazda zmiana to lista operacji {k, ..., from, to}: najpierw na ekranie, potem do bazy, po kolei.
+// Cofniecie rusza tylko to, co nadal ma wartosc ustawiona przez nas — cudzych zmian nie nadpisuje.
+//   a: udzial osoby w pozycji   f: pole pozycji   x: istnienie pozycji
+//   t: napiwek                  y: kto wylozyl napiwek   w: wplata osoby (null = brak)
+let history = [], redoStack = [];
+let chain = Promise.resolve();
+let pending = 0;
+const alias = {}; // przywrocona pozycja dostaje w bazie nowe id: stare -> nowe
+const rid = (id) => { while (alias[id]) id = alias[id]; return id; };
+const itemById = (id) => items.find(x => x.id === rid(id));
+
+function enqueue(fn) {
+  pending++;
+  chain = chain.then(fn)
+    .catch(e => toast(t('Błąd: ') + e.message))
+    .then(() => { if (--pending === 0) synced(); });
+}
+
+function sharesOf(itemId) {
+  const s = {};
+  for (const a of assignments) if (a.item_id === rid(itemId) && people.some(p => p.id === a.person_id)) s[a.person_id] = a.shares || 1;
+  return s;
+}
+
+function readOp(o) {
+  if (o.k === 'a') return itemById(o.id) ? sharesOf(o.id)[o.p] || 0 : undefined;
+  if (o.k === 'f') return (itemById(o.id) || {})[o.f];
+  if (o.k === 'x') return !!itemById(o.id);
+  if (o.k === 't') return Number(session.tip) || 0;
+  if (o.k === 'y') return tipPayerIds().join();
+  const pay = payments.find(x => x.person_id === o.p);
+  return pay ? Number(pay.amount) || 0 : null;
+}
+function same(a, b) {
+  if (typeof a === 'number' && b !== null && b !== undefined) return Math.abs(a - Number(b)) < 0.005;
+  return String(a) === String(b);
+}
+
+function writeOp(o, v) {
+  if (o.k === 'a') {
+    const iid = rid(o.id);
+    assignments = assignments.filter(a => !(a.item_id === iid && a.person_id === o.p));
+    if (v) assignments.push({ item_id: iid, person_id: o.p, session_id: sessionId, shares: v });
+    enqueue(() => api.setAssignment(sessionId, rid(o.id), o.p, v));
+  } else if (o.k === 'f') {
+    itemById(o.id)[o.f] = v;
+    enqueue(() => api.updateItem(rid(o.id), { [o.f]: v }));
+  } else if (o.k === 't') {
+    session.tip = v;
+    enqueue(() => api.updateSession(sessionId, { tip: v }));
+  } else if (o.k === 'y') {
+    const ids = v ? v.split(',') : [];
+    session.tip_payers = ids;
+    enqueue(() => api.updateSession(sessionId, { tip_payers: ids }));
+  } else if (o.k === 'w') {
+    payments = payments.filter(x => x.person_id !== o.p);
+    if (v !== null) payments.push({ session_id: sessionId, person_id: o.p, amount: v });
+    enqueue(() => api.setPayment(sessionId, o.p, v));
+  } else if (!v) { // usuniecie pozycji — zapamietaj, co przywrocic
+    const it = itemById(o.id);
+    o.row = { name: it.name, orig_name: it.orig_name || null, qty: it.qty, unit_price: it.unit_price, position: it.position };
+    o.as = Object.entries(sharesOf(o.id));
+    items = items.filter(x => x !== it);
+    assignments = assignments.filter(a => a.item_id !== it.id);
+    enqueue(() => api.deleteItem(rid(o.id)));
+  } else {
+    const old = rid(o.id);
+    const as = o.as;
+    items = [...items, { ...o.row, id: old, session_id: sessionId }].sort((a, b) => a.position - b.position);
+    assignments.push(...as.map(([p, sh]) => ({ item_id: old, person_id: p, session_id: sessionId, shares: sh })));
+    const row = { ...o.row };
+    enqueue(async () => {
+      const added = await api.addItems(sessionId, [row]);
+      if (!added[0]) throw new Error(t('nie udało się zapisać pozycji'));
+      const id = added[0].id;
+      alias[old] = id;
+      for (const x of items) if (x.id === old) x.id = id;
+      for (const a of assignments) if (a.item_id === old) a.item_id = id;
+      for (const [p, sh] of as) await api.setAssignment(sessionId, id, p, sh);
+    });
+  }
+}
+
+// zwraca liczbe operacji pominietych, bo ktos inny zdazyl zmienic to samo
+function applyOps(ops, forward, force) {
+  let skipped = 0;
+  for (const o of forward ? ops : [...ops].reverse()) {
+    if (!force && !same(readOp(o), forward ? o.from : o.to)) { skipped++; continue; }
+    writeOp(o, forward ? o.to : o.from);
+  }
+  return skipped;
+}
+
+// autos: osoby, ktorych wplata liczy sie sama i ma nadazyc za zmiana rachunku
+function perform(label, ops, autos = currentAutos()) {
+  applyOps(ops, true, true);
+  const pay = rebalanceOps(autos);
+  applyOps(pay, true, true);
+  const all = [...ops, ...pay];
+  if (all.length) {
+    history.push({ label, ops: all });
+    if (history.length > 100) history.shift();
+    redoStack = [];
+  }
+  render();
+}
+
+function travel(from, to, forward) {
+  const h = from.pop();
+  if (!h) return;
+  const skipped = applyOps(h.ops, forward);
+  to.push(h);
+  toast(skipped
+    ? t('Część zmian pominięto — ktoś zdążył je zmienić')
+    : t(forward ? 'Ponowiono' : 'Cofnięto') + ': ' + h.label);
+  render();
+}
+
+// ---------- przypisania ----------
+function setShares(itemId, next, label) {
+  const old = sharesOf(itemId);
+  if (Object.values(next).some(v => v > 9)) return toast(t('Najwyżej 9 sztuk lub udziałów na osobę'));
+  const ops = [];
+  for (const p of new Set([...Object.keys(old), ...Object.keys(next)])) {
+    if ((old[p] || 0) !== (next[p] || 0)) ops.push({ k: 'a', id: itemId, p, from: old[p] || 0, to: next[p] || 0 });
+  }
+  if (ops.length) perform(label, ops);
+}
+
+function toggleAssign(itemId, personId) {
+  const item = itemById(itemId);
+  const person = people.find(p => p.id === personId);
+  if (!item || !person) return;
+  const had = sharesOf(itemId)[personId];
+  openId = null;
+  setShares(itemId, tapShares(sharesOf(itemId), personId), person.name + (had ? ' − ' : ' + ') + item.name);
+}
+
+function stepShares(itemId, personId, d) {
+  const item = itemById(itemId);
+  const person = people.find(p => p.id === personId);
+  if (!item || !person) return;
+  setShares(itemId, changeShares(Number(item.qty), sharesOf(itemId), personId, d), person.name + (d > 0 ? ' + ' : ' − ') + item.name);
+}
+
+function clearShares(itemId) {
+  const item = itemById(itemId);
+  if (item) setShares(itemId, {}, t('Zdjęto wszystkich') + ': ' + item.name);
+}
+
+// pozycje, ktorych nikt nie wzial, dzielone rowno na wszystkich
+function assignRest() {
+  if (!people.length || !items.length) return toast(t('Brak osób lub pozycji'));
+  const ops = [];
+  for (const item of items) {
+    if (Object.keys(sharesOf(item.id)).length) continue;
+    for (const p of people) ops.push({ k: 'a', id: item.id, p: p.id, from: 0, to: 1 });
+  }
+  if (!ops.length) return toast(t('Wszystko już przypisane'));
+  perform(t('Niczyje dla wszystkich'), ops);
+}
+
+// zmiana ilosci: reczny podzial na sztuki przestaje pasowac, wiec wraca do rownego
+function qtyOps(item, from, to) {
+  const s = sharesOf(item.id);
+  const ops = [{ k: 'f', id: item.id, f: 'qty', from, to }];
+  if (!isEven(s) && byPieces(from, Object.keys(s).length)) {
+    for (const p in s) if (s[p] !== 1) ops.push({ k: 'a', id: item.id, p, from: s[p], to: 1 });
+  }
+  return ops;
 }
 
 // "4x Piwo" -> 4 osobne pozycje po 1 szt.
@@ -564,54 +726,73 @@ async function splitItem(item) {
   } catch (e) { toast('Błąd: ' + e.message); }
 }
 
-async function toggleAssign(itemId, personId) {
-  const exists = assignments.some(a => a.item_id === itemId && a.person_id === personId);
-  try { await api.setAssignment(sessionId, itemId, personId, exists ? 0 : 1); synced(); }
-  catch (e) { toast('Błąd: ' + e.message); }
-}
-
-// jednym tapnieciem: kazda pozycja podzielona rowno na wszystkich
-async function assignEveryoneToEverything() {
-  if (!people.length || !items.length) return toast('Brak osób lub pozycji');
-  if (!confirm('Przypisać WSZYSTKIE osoby do WSZYSTKICH pozycji (po równo)? Istniejące przypisania zostaną zachowane.')) return;
-  try {
-    const n = await api.assignEveryone(sessionId);
-    toast(n ? `Przypisano ${n} pozycji 👥` : 'Wszystko już przypisane');
-    synced();
-  } catch (e) { toast('Błąd: ' + e.message); }
-}
-
-// zwieksz udzial osoby w pozycji (np. para je za dwoje): 1 -> 2 -> 3 ... max 9
-async function bumpShares(itemId, personId) {
-  const a = assignments.find(x => x.item_id === itemId && x.person_id === personId);
-  if (!a) return;
-  const next = Math.min(9, (a.shares || 1) + 1);
-  try { await api.setAssignment(sessionId, itemId, personId, next); synced(); }
-  catch (e) { toast('Błąd: ' + e.message); }
-}
-
 // ---------- kto zaplacil ----------
-async function togglePayer(personId) {
-  const exists = payments.some(x => x.person_id === personId);
-  let amount = null;
-  if (!exists) {
-    const t = computeTotals();
-    const paid = paidByPerson();
-    let others = 0;
-    for (const p of people) if (p.id !== personId) others += paid[p.id] || 0;
-    amount = Math.max(0, Math.round((t.billTotal - others) * 100) / 100);
-  }
-  try { await api.setPayment(sessionId, personId, amount); synced(); }
-  catch (e) { toast('Błąd: ' + e.message); }
+// Baza trzyma tylko kwoty. Wplata liczy sie sama, jesli wyliczyla ja ta strona i nikt jej nie zmienil
+// albo gdy wplaty to po prostu rachunek podzielony rowno. Kwot wpisanych przez kogos innego nie ruszamy.
+const autoAmt = {};
+function payRows() { return payments.filter(x => people.some(p => p.id === x.person_id)); }
+
+// tyle powinny dac razem wplaty: rachunek bez napiwku wylozonego osobno przez osoby bez wplaty
+function payTarget() {
+  const paid = paidByPerson();
+  let extra = 0;
+  for (const p of people) if (!payments.some(x => x.person_id === p.id)) extra += paid[p.id];
+  return Math.max(0, computeTotals().billTotal - extra);
 }
 
-const paymentTimers = {}; // person_id -> timer; osobno, zeby edycja dwoch wplat pod rzad nie zgubila pierwszej
-function savePayment(personId, amount) {
-  clearTimeout(paymentTimers[personId]);
-  paymentTimers[personId] = setTimeout(async () => {
-    try { await api.setPayment(sessionId, personId, amount); synced(); }
-    catch (e) { toast('Błąd: ' + e.message); }
-  }, 600);
+function currentAutos() {
+  const rows = payRows();
+  const target = payTarget();
+  const sum = rows.reduce((s, x) => s + Number(x.amount), 0);
+  const equal = rows.every(x => Math.abs(Number(x.amount) - target / rows.length) < 0.011);
+  if (Math.abs(sum - target) < 0.02 && equal) return rows.map(x => x.person_id);
+  return rows.filter(x => same(autoAmt[x.person_id], Number(x.amount))).map(x => x.person_id);
+}
+
+function rebalanceOps(autos) {
+  const rows = payRows();
+  const auto = rows.filter(x => autos.includes(x.person_id));
+  if (!auto.length) return [];
+  const fixed = rows.filter(x => !autos.includes(x.person_id)).reduce((s, x) => s + Number(x.amount), 0);
+  const parts = splitCents(payTarget() - fixed, auto.length);
+  const ops = [];
+  auto.forEach((x, i) => {
+    autoAmt[x.person_id] = parts[i];
+    if (!same(Number(x.amount), parts[i])) ops.push({ k: 'w', p: x.person_id, from: Number(x.amount), to: parts[i] });
+  });
+  return ops;
+}
+
+function togglePayer(personId) {
+  const person = people.find(p => p.id === personId);
+  const row = payments.find(x => x.person_id === personId);
+  let autos = currentAutos();
+  if (row) {
+    const left = payRows().filter(x => x.person_id !== personId).map(x => x.person_id);
+    autos = left.length === 1 ? left : autos.filter(id => id !== personId);
+    perform(t('Nie płaci') + ': ' + person.name, [{ k: 'w', p: personId, from: Number(row.amount), to: null }], autos);
+  } else {
+    perform(t('Płaci') + ': ' + person.name, [{ k: 'w', p: personId, from: null, to: 0 }], [...autos, personId]);
+  }
+}
+
+// ---------- wybor silnika AI ----------
+const ENGINES = { auto: 'AI: automatycznie', gemini: 'AI: tylko Gemini', deepseek: 'AI: tylko DeepSeek' };
+function aiEngine() {
+  const v = localStorage.getItem('aiEngine');
+  return ENGINES[v] ? v : 'auto';
+}
+// widoczne tylko dla administratorow; o tym, kto moze uzyc DeepSeeka, i tak decyduje serwer
+async function addEngineSelect(after) {
+  const { data } = await db.rpc('is_admin');
+  if (!data) return;
+  const sel = document.createElement('select');
+  sel.id = 'ai-engine';
+  sel.setAttribute('aria-label', 'Silnik AI');
+  for (const [v, label] of Object.entries(ENGINES)) sel.add(new Option(t(label), v));
+  sel.value = aiEngine();
+  sel.onchange = () => localStorage.setItem('aiEngine', sel.value);
+  after.insertAdjacentElement('afterend', sel);
 }
 
 // ---------- klucz AI (wlasny klucz Gemini per urzadzenie) ----------
@@ -687,7 +868,7 @@ async function analyzePhoto() {
     const r = await fetch('/api/parse-receipt', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ image: lastPhoto.base64, mimeType: 'image/jpeg', userKey }),
+      body: JSON.stringify({ image: lastPhoto.base64, mimeType: 'image/jpeg', userKey, engine: aiEngine() }),
     });
     const data = await r.json().catch(() => ({}));
     if (r.status === 403 && data.needKey) {
@@ -716,11 +897,14 @@ async function analyzePhoto() {
         position: hadItems + idx,
       };
     });
+    const autos = currentAutos();
     await api.addItems(sessionId, rows);
 
     const extra = await applyReceiptMeta(data, hadItems);
-    status.textContent = `✅ Rozpoznano ${parsed.length} pozycji — sprawdź i popraw w razie potrzeby.` + extra;
-    synced();
+    status.textContent = `✅ ${data.engine === 'deepseek' ? 'DeepSeek' : 'Gemini'}: rozpoznano ${parsed.length} pozycji — sprawdź i popraw w razie potrzeby.` + extra;
+    api.announce(chan);
+    await loadAll();
+    if (!pending) { applyOps(rebalanceOps(autos), true, true); render(); }
   } catch (err) {
     status.textContent = '❌ ' + err.message;
     showRetry(true);
@@ -779,14 +963,13 @@ function downscale(file) {
 
 // ---------- render ----------
 function render() {
-  // nie nadpisuj, gdy ktoś właśnie edytuje pole
-  const ae = document.activeElement;
-  if (ae && ae.tagName === 'INPUT' && (ae.closest('#items-list') || ae.closest('#payer-rows'))) {
-    if (!renderPending) {
-      renderPending = true;
-      ae.addEventListener('blur', () => { renderPending = false; render(); }, { once: true });
-    }
-    return;
+  // nie nadpisuj, gdy ktos wlasnie edytuje pole ani w polowie dotkniecia (klikniecie trafiloby w proznie)
+  if (pointerDown || committing || isFieldFocused()) { renderLater = true; return; }
+  renderLater = false;
+  const focusId = document.activeElement && document.activeElement.id;
+  if (!people.some(p => p.id === curId)) {
+    const me = session.group_id ? localStorage.getItem('me-' + session.group_id) : null;
+    curId = people.some(p => p.id === me) ? me : (people[0] ? people[0].id : null);
   }
 
   const sn = $('session-name');
@@ -799,6 +982,9 @@ function render() {
   renderTip();
   renderPayers();
   renderSummary();
+  renderBar();
+  const f = focusId && $(focusId);
+  if (f && document.activeElement !== f) f.focus({ preventScroll: true });
 }
 
 function renderReceipts() {
@@ -827,7 +1013,8 @@ function renderPeople() {
   for (const p of people) {
     // usuwa tylko ✕ - klikniecie w imie nie kasuje osoby przez przypadek
     const chip = document.createElement('span');
-    chip.className = 'chip';
+    chip.className = 'chip person';
+    chip.style.setProperty('--c', colorOf(p.id));
     chip.textContent = p.name;
     const x = document.createElement('button');
     x.className = 'x';
@@ -839,118 +1026,215 @@ function renderPeople() {
   }
 }
 
+// ---------- osoby w kolorach ----------
+const COLORS = ['#b9b4ff', '#7fdcbc', '#ffb59a', '#f7a8c9', '#ffd166', '#93c9ff', '#c6df7a', '#d9c2a8'];
+const colorOf = (id) => COLORS[Math.max(0, people.findIndex(p => p.id === id)) % COLORS.length];
+// najkrotszy poczatek imienia, ktory odroznia osobe od pozostalych
+function initials(id) {
+  const n = (people.find(p => p.id === id) || { name: '?' }).name;
+  let k = 1;
+  while (k < Math.min(4, n.length) && people.some(o => o.id !== id && o.name.slice(0, k).toLowerCase() === n.slice(0, k).toLowerCase())) k++;
+  return n.slice(0, k);
+}
+const num2 = (n) => Number(n).toLocaleString('pl-PL', { maximumFractionDigits: 2, useGrouping: false });
+const avatar = (id, extra = '') => `<span class="av" style="--c:${colorOf(id)}">${escapeHtml(initials(id))}${extra}</span>`;
+const PEN = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1-5L16 4l4 4L9 19z"/></svg>';
+
+function stepper(item, p, s, key) {
+  const v = s[p.id] || 0;
+  const n = Object.keys(s).length;
+  const shown = v && byPieces(Number(item.qty), n) ? num2(item.qty * v / sumShares(s)) : v;
+  const name = escapeHtml(p.name);
+  return `<div class="step${v ? ' mine' : ''}" style="--c:${colorOf(p.id)}">${avatar(p.id)}<span class="grow">${name}${v ? `<small>${fmtC(item.qty * item.unit_price * v / sumShares(s))}</small>` : ''}</span>`
+    + `<button id="${key}m-${p.id}" data-act="step" data-p="${p.id}" data-d="-1" aria-label="${name}: ${t('odejmij')}"${v ? '' : ' aria-disabled="true"'}>−</button><output>${shown}</output>`
+    + `<button id="${key}p-${p.id}" data-act="step" data-p="${p.id}" data-d="1" aria-label="${name}: ${t('dodaj')}">+</button></div>`;
+}
+
 function renderItems() {
+  const pick = $('person-pick');
+  pick.innerHTML = people.map(p =>
+    `<button id="pick-${p.id}" data-pick="${p.id}" style="--c:${colorOf(p.id)}" aria-pressed="${p.id === curId}"><i></i>${escapeHtml(p.name)}</button>`).join('')
+    + `<button id="pick-add" data-pick="" aria-label="${t('Dodaj osobę')}">+</button>`;
+  pick.classList.toggle('hidden', !items.length);
+
+  const hint = $('assign-hint');
+  const me = people.find(p => p.id === curId);
+  hint.textContent = me
+    ? `${t('Dotknij pozycji, które ma')} ${me.name}. ${t('Jedno dotknięcie bierze całość.')}`
+    : t('Dodaj osoby, żeby przypisać im pozycje.');
+  hint.classList.toggle('hidden', !items.length);
+
   const box = $('items-list');
-  box.innerHTML = '';
   if (!items.length) {
     box.innerHTML = '<p class="muted small">' + t('Brak pozycji — wgraj zdjęcie paragonu lub dodaj ręcznie.') + '</p>';
     return;
   }
-  for (const item of items) {
-    const itemAssignments = assignments.filter(a => a.item_id === item.id);
-    const totalSh = itemAssignments.reduce((s, a) => s + (a.shares || 1), 0);
-    // przy ilosci ulamkowej (2,5) udzialy sa calkowite, wiec wystarczy, ze ktokolwiek jest przypisany
-    const q = Number.isInteger(Number(item.qty)) ? Number(item.qty) : 1;
-    // zielony dopiero gdy udzialy pokrywaja liczbe sztuk (przy 1 szt. wystarczy ktokolwiek)
-    let state = ' unassigned';
-    if (itemAssignments.length) state = (q > 1 && totalSh < q) ? ' partial' : ' done';
-    const div = document.createElement('div');
-    div.className = 'item' + state;
+  box.innerHTML = items.map((item) => {
+    const id = item.id;
+    const s = sharesOf(id);
+    const ids = people.filter(p => s[p.id]).map(p => p.id);
+    const total = sumShares(s);
+    const pieces = byPieces(Number(item.qty), ids.length);
+    const split = pieces && ids.length > 1;
+    const mine = !!s[curId];
+    const edit = rid(editId) === id;
+    const open = rid(openId) === id;
+    const name = escapeHtml(item.name);
+    const who = ids.map(p => avatar(p, split ? ' ' + num2(item.qty * s[p] / total) : (s[p] > 1 && ids.length > 1 ? ' ×' + s[p] : ''))).join('');
+    const orig = item.orig_name && item.orig_name !== item.name ? escapeHtml(item.orig_name) : '';
 
-    // wiersz 1: nazwa + usun
-    const top = document.createElement('div');
-    top.className = 'item-top';
+    return `<div class="item${mine ? ' mine' : ''}" data-id="${id}" style="--c:${colorOf(curId)}">
+      <div class="item-row">
+        <button class="item-tap" id="tap-${id}" data-act="tap" aria-pressed="${mine}"><span class="grow">${name}<small>${num2(item.qty)} × ${fmtC(item.unit_price)}${orig ? ' · ' + orig : ''}</small></span><span class="who">${who || `<span class="none">${t('niczyje')}</span>`}</span><b class="item-total">${fmtC(item.qty * item.unit_price)}</b></button>
+        <button class="item-pen" id="pen-${id}" data-act="edit" aria-expanded="${edit}" aria-label="${t('Edytuj')}: ${name}">${PEN}</button>
+      </div>`
+      + (split && !edit ? `<button class="btn-split" id="open-${id}" data-act="open" aria-expanded="${open}">${open ? t('Gotowe') : t('Nie po równo? Zmień sztuki')}</button>` : '')
+      + (split && open && !edit ? `<div class="item-steps">${people.filter(p => s[p.id]).map(p => stepper(item, p, s, 'o')).join('')}</div>` : '')
+      + (edit ? `<div class="item-edit">
+        <label class="wide">${t('Nazwa')}<input type="text" id="ed-name" data-f="name" maxlength="120" value="${name}"></label>
+        ${orig ? `<button class="orig-name wide" id="ed-orig" data-act="orig">🧾 ${orig} — ${t('użyj nazwy z paragonu')}</button>` : ''}
+        <div><label for="ed-qty">${t('Ilość')}</label><div class="qty"><button id="qty-m" data-act="qty" data-d="-1" aria-label="${t('Ilość')}: ${t('odejmij')}">−</button><input type="text" inputmode="decimal" id="ed-qty" data-f="qty" value="${num2(item.qty)}"><button id="qty-p" data-act="qty" data-d="1" aria-label="${t('Ilość')}: ${t('dodaj')}">+</button></div></div>
+        <label>${t('Cena za sztukę')}<input type="text" inputmode="decimal" id="ed-price" data-f="unit_price" value="${num2(item.unit_price)}"></label>
+        ${people.length ? `<div class="wide"><p class="muted small">${t('Kto to miał? + dodaje, − odejmuje')} (${pieces ? t('sztuki') : t('udziały')})</p>${people.map(p => stepper(item, p, s, 'e')).join('')}</div>` : ''}
+        ${ids.length ? `<button class="btn-split" id="ed-clear" data-act="clear">${t('Zdejmij wszystkich')}</button>` : '<span></span>'}
+        ${Number.isInteger(Number(item.qty)) && item.qty > 1 ? `<button class="btn-split" id="ed-split" data-act="split">${t('Rozdziel na')} ${item.qty} × 1 ${t('szt.')}</button>` : '<span></span>'}
+        <button class="btn-small btn-danger" id="ed-del" data-act="del">${t('Usuń pozycję')}</button>
+        <button class="btn-small" id="ed-done" data-act="edit">${t('Gotowe')}</button>
+      </div>` : '') + '</div>';
+  }).join('');
+}
 
-    const iName = mkInput('text', item.name, 'i-name');
-    iName.oninput = () => saveItem(item.id, { name: iName.value });
+// pasek na dole: ile ma wybrana osoba, ile jest niczyje, cofanie
+function renderBar() {
+  $('split-bar').classList.toggle('hidden', !items.length || !people.length);
+  const tot = computeTotals();
+  const me = people.find(p => p.id === curId);
+  $('bar-me').textContent = me ? `${me.name}: ${fmtC(tot.shares[me.id])}` : '';
+  const left = $('bar-left');
+  left.textContent = tot.unassignedSum > 0.005 ? `${t('Niczyje')}: ${fmtC(tot.unassignedSum)}` : t('Wszystko przypisane');
+  left.classList.toggle('ok', tot.unassignedSum <= 0.005);
+  $('bar-last').textContent = history.length ? history[history.length - 1].label : t('Brak zmian do cofnięcia');
+  $('btn-undo').setAttribute('aria-disabled', String(!history.length));
+  $('btn-redo').setAttribute('aria-disabled', String(!redoStack.length));
+}
 
-    const del = document.createElement('button');
-    del.className = 'btn-del';
-    del.textContent = '✕';
-    del.onclick = () => removeItem(item.id);
+// ---------- obsluga dotyku i pol ----------
+let pointerDown = false;
+let renderLater = false;
+let committing = false; // trwa zdarzenie change: przebudowa listy teraz zabralaby fokus nastepnemu polu
+let field = null; // {from, autos} pola, ktore jest wlasnie edytowane
 
-    top.append(iName, del);
+function isFieldFocused() {
+  const ae = document.activeElement;
+  return !!ae && ae.tagName === 'INPUT' && !!(ae.closest('#items-list') || ae.closest('#payer-rows'));
+}
+const parseNum = (v) => Math.max(0, parseFloat(String(v).replace(/\s/g, '').replace(',', '.')) || 0);
 
-    // wiersz 2: ilosc x cena = suma
-    const mid = document.createElement('div');
-    mid.className = 'item-mid';
+function bindSplitUI() {
+  const flush = () => setTimeout(() => { if (renderLater) render(); }, 60);
+  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { pointerDown = false; flush(); }, true);
+  document.addEventListener('focusout', flush);
+  // telefon schowany w trakcie pisania: zatwierdz pole, zeby kwota nie przepadla
+  document.addEventListener('visibilitychange', () => { if (document.hidden) commitField(); });
 
-    const iQty = mkInput('number', item.qty, 'i-qty');
-    iQty.min = 1; iQty.step = 'any'; iQty.inputMode = 'decimal';
-    iQty.oninput = () => {
-      item.qty = Math.max(1, Number(iQty.value) || 1);
-      showTotal();
-      saveItem(item.id, { qty: item.qty });
-    };
+  $('person-pick').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (!b.dataset.pick) { $('person-name').focus(); return; }
+    commitField();
+    curId = b.dataset.pick;
+    render();
+  });
 
-    const x = document.createElement('span');
-    x.className = 'muted';
-    x.textContent = '×';
+  $('items-list').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    commitField(); // na iOS dotkniecie przycisku nie zabiera fokusu z pola
+    const id = b.closest('.item').dataset.id;
+    const item = itemById(id);
+    if (!item) return render();
+    const d = Number(b.dataset.d);
+    const act = b.dataset.act;
+    if (act === 'tap') { if (curId) toggleAssign(id, curId); else $('person-name').focus(); }
+    else if (act === 'edit') { editId = rid(editId) === item.id ? null : item.id; openId = null; render(); }
+    else if (act === 'open') { openId = rid(openId) === item.id ? null : item.id; render(); }
+    else if (act === 'step') stepShares(id, b.dataset.p, d);
+    else if (act === 'clear') clearShares(id);
+    else if (act === 'del') removeItem(id);
+    else if (act === 'split') { editId = null; splitItem(item); }
+    else if (act === 'orig') perform(t('Edycja') + ': ' + item.orig_name, [{ k: 'f', id, f: 'name', from: item.name, to: item.orig_name }]);
+    else if (act === 'qty') {
+      const from = Number(item.qty);
+      const to = Math.round((from + d) * 1000) / 1000;
+      if (to >= 1) perform(t('Zmiana ilości') + ': ' + item.name, qtyOps(item, from, to));
+    }
+  });
 
-    // w bazie cena bywa niezaokraglona (kwota z paragonu / ilosc) — zaokraglamy tylko to, co widac
-    const iPrice = mkInput('number', Math.round(item.unit_price * 100) / 100, 'i-price');
-    iPrice.min = 0; iPrice.step = 'any'; iPrice.inputMode = 'decimal';
-    iPrice.oninput = () => {
-      item.unit_price = Math.max(0, Number(iPrice.value) || 0);
-      showTotal();
-      saveItem(item.id, { unit_price: item.unit_price });
-    };
+  $('btn-undo').onclick = () => { commitField(); travel(history, redoStack, false); };
+  $('btn-redo').onclick = () => { commitField(); travel(redoStack, history, true); };
 
-    const eq = document.createElement('span');
-    eq.className = 'muted';
-    eq.textContent = '=';
-
-    const total = document.createElement('span');
-    total.className = 'item-total';
-    const showTotal = () => { total.textContent = fmtC(item.qty * item.unit_price); };
-    showTotal();
-
-    mid.append(iQty, x, iPrice, eq, total);
-
-    const actions = document.createElement('div');
-    actions.className = 'item-actions chips';
-    for (const p of people) {
-      const a = assignments.find(x => x.item_id === item.id && x.person_id === p.id);
-      const chip = document.createElement('button');
-      chip.className = 'chip assignable' + (a ? ' on' : '');
-      chip.textContent = p.name + (a && (a.shares || 1) > 1 ? ' ×' + a.shares : '');
-      chip.onclick = () => toggleAssign(item.id, p.id);
-      actions.appendChild(chip);
-      if (a) {
-        const plus = document.createElement('button');
-        plus.className = 'chip-plus';
-        plus.textContent = '+';
-        plus.title = 'Zwiększ udział (np. je za dwoje)';
-        plus.onclick = (ev) => { ev.stopPropagation(); bumpShares(item.id, p.id); };
-        actions.appendChild(plus);
+  // Jedno wejscie w pole = jeden zapis i jeden krok cofania. W trakcie pisania liczymy tylko na ekranie.
+  const view = $('view-session');
+  view.addEventListener('focusin', (e) => {
+    const el = e.target;
+    const id = el.closest('.item') && el.closest('.item').dataset.id;
+    if (el.dataset.f && itemById(id)) field = { from: itemById(id)[el.dataset.f], autos: currentAutos() };
+    else if (el.dataset.w) field = { from: readOp({ k: 'w', p: el.dataset.w }), autos: currentAutos() };
+    else if (el.id === 'tip-input') field = { from: Number(session.tip) || 0, autos: currentAutos() };
+  });
+  view.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.target.dataset.f || e.target.dataset.w || e.target.id === 'tip-input')) e.target.blur(); });
+  view.addEventListener('input', (e) => {
+    const el = e.target;
+    const f = el.dataset.f;
+    if (!f || f === 'name') return;
+    const item = itemById(el.closest('.item').dataset.id);
+    if (!item) return;
+    item[f] = f === 'qty' ? Math.max(1, parseNum(el.value)) : parseNum(el.value);
+    el.closest('.item').querySelector('.item-total').textContent = fmtC(item.qty * item.unit_price);
+    renderSummary();
+    renderBar();
+  });
+  view.addEventListener('change', (e) => {
+    if (!field) return;
+    committing = true;
+    try { commit(e.target); } finally { committing = false; flush(); }
+  });
+  function commit(el) {
+    const { from, autos } = field;
+    if (el.dataset.f) {
+      const f = el.dataset.f;
+      const item = itemById(el.closest('.item').dataset.id);
+      if (!item) return;
+      const label = t('Edycja') + ': ' + item.name;
+      if (f === 'name') {
+        const to = el.value.trim();
+        if (to && to !== from) perform(label, [{ k: 'f', id: item.id, f, from, to }], autos);
+      } else {
+        const v = parseNum(el.value);
+        if (f === 'qty' && v < 1) toast(t('Ilość musi wynosić co najmniej 1. Przy wadze wpisz 1 i kwotę całej pozycji.'), 5000);
+        const to = f === 'qty' ? Math.max(1, v) : v;
+        if (!same(Number(from), to)) perform(label, f === 'qty' ? qtyOps(item, Number(from), to) : [{ k: 'f', id: item.id, f, from: Number(from), to }], autos);
       }
+    } else if (el.dataset.w) {
+      const p = el.dataset.w;
+      const label = t('Wpłata') + ': ' + (people.find(x => x.id === p) || {}).name;
+      // puste pole = policz sam
+      if (!el.value.trim()) return perform(label, [], [...autos, p]);
+      const to = Math.round(parseNum(el.value) * 100) / 100;
+      delete autoAmt[p];
+      if (!same(from, to)) perform(label, [{ k: 'w', p, from, to }], autos.filter(x => x !== p));
+    } else if (el.id === 'tip-input') {
+      const to = parseNum(el.value);
+      if (!same(from, to)) perform(t('Zmiana napiwku'), [{ k: 't', from, to }], autos);
     }
-    if (q > 1) {
-      const split = document.createElement('button');
-      split.className = 'btn-split';
-      split.textContent = `${t('Rozdziel na')} ${q} × 1 ${t('szt.')}`;
-      split.onclick = () => splitItem(item);
-      actions.appendChild(split);
-    }
-
-    div.append(top, mid);
-
-    // oryginalna nazwa z paragonu - dotkniecie wstawia ja do pola nazwy
-    if (item.orig_name && item.orig_name !== item.name) {
-      const orig = document.createElement('button');
-      orig.className = 'orig-name';
-      orig.textContent = '🧾 ' + item.orig_name;
-      orig.title = t('Nazwa z paragonu — dotknij, aby jej użyć');
-      orig.onclick = () => {
-        iName.value = item.orig_name;
-        saveItem(item.id, { name: item.orig_name });
-      };
-      div.append(orig);
-    }
-
-    div.append(actions);
-    box.appendChild(div);
   }
+}
+
+// zatwierdza edytowane pole (blur wywoluje zdarzenie change)
+function commitField() {
+  const ae = document.activeElement;
+  if (ae && ae.tagName === 'INPUT' && (isFieldFocused() || ae.id === 'tip-input')) ae.blur();
 }
 
 function mkInput(type, value, cls) {
@@ -985,6 +1269,7 @@ function renderTip() {
     }
   }
 
+  $('tip-more').classList.toggle('hidden', !(Number(session.tip) > 0));
   const box = $('tip-payers');
   if (!box) return;
   box.innerHTML = '';
@@ -996,7 +1281,8 @@ function renderTip() {
   for (const p of people) {
     const on = tp.indexOf(p.id) !== -1;
     const chip = document.createElement('button');
-    chip.className = 'chip assignable' + (on ? ' on' : '');
+    chip.className = 'chip assignable person' + (on ? ' on' : '');
+    chip.style.setProperty('--c', colorOf(p.id));
     const share = on && tp.length > 1 ? ' ' + fmtC((Number(session.tip) || 0) / tp.length) : '';
     chip.textContent = p.name + share;
     chip.onclick = () => toggleTipPayer(p.id);
@@ -1004,14 +1290,10 @@ function renderTip() {
   }
 }
 
-async function toggleTipPayer(personId) {
+function toggleTipPayer(personId) {
   const tp = tipPayerIds();
-  const i = tp.indexOf(personId);
-  if (i === -1) tp.push(personId); else tp.splice(i, 1);
-  session.tip_payers = tp; // od razu, zeby UI nie mrugal przed odswiezeniem
-  try { await api.updateSession(sessionId, { tip_payers: tp }); }
-  catch { toast('Nie zapisano — brakuje kolumny tip_payers? Uruchom migration-2026-08.sql', 6000); }
-  synced();
+  const to = tp.includes(personId) ? tp.filter(id => id !== personId) : [...tp, personId];
+  perform(t('Kto wyłożył napiwek'), [{ k: 'y', from: tp.join(), to: to.join() }]);
 }
 
 // oblicza koszty pozycji + napiwek per osoba
@@ -1071,7 +1353,8 @@ function renderPayers() {
   for (const p of people) {
     const isPayer = payments.some(x => x.person_id === p.id);
     const chip = document.createElement('button');
-    chip.className = 'chip assignable' + (isPayer ? ' on' : '');
+    chip.className = 'chip assignable person' + (isPayer ? ' on' : '');
+    chip.style.setProperty('--c', colorOf(p.id));
     chip.textContent = p.name;
     chip.onclick = () => togglePayer(p.id);
     chipsBox.appendChild(chip);
@@ -1085,13 +1368,21 @@ function renderPayers() {
     const label = document.createElement('span');
     label.className = 'payer-name';
     label.textContent = person.name;
-    const input = mkInput('number', Math.round((Number(pay.amount) || 0) * 100) / 100, 'i-price');
-    input.min = 0; input.step = 0.01; input.inputMode = 'decimal';
-    input.oninput = () => savePayment(pay.person_id, Math.max(0, Number(input.value) || 0));
+    const input = mkInput('text', num2(pay.amount), 'i-price');
+    input.inputMode = 'decimal';
+    input.id = 'pay-' + pay.person_id;
+    input.dataset.w = pay.person_id;
+    input.setAttribute('aria-label', person.name);
     const zl = document.createElement('span');
     zl.textContent = cur() === 'PLN' ? 'zł' : cur();
     row.append(label, input, zl);
     rowsBox.appendChild(row);
+  }
+  if (payRows().length > 1) {
+    const info = document.createElement('p');
+    info.className = 'muted small pay-info';
+    info.textContent = t('Wpisz kwotę jednej osobie, reszta przeliczy się sama. Puste pole też liczy się samo.');
+    rowsBox.appendChild(info);
   }
 }
 
@@ -1114,7 +1405,7 @@ function renderSummary() {
     const plnTxt = cur() !== 'PLN' && rate ? `<span class="details">≈ ${fmt(t2.owed[p.id] * rate)} zł</span>` : '';
     const row = document.createElement('div');
     row.className = 'summary-row clickable';
-    row.innerHTML = `<span><span class="chev">▸</span> ${escapeHtml(p.name)}${t2.tip > 0 ? `<span class="details">${t('pozycje')} ${fmtC(t2.shares[p.id])} + ${t('napiwek')} ${fmtC(t2.tipShares[p.id])}</span>` : ''}</span><span class="amount-col"><strong>${fmtC(t2.owed[p.id])}</strong>${plnTxt}</span>`;
+    row.innerHTML = `<span><span class="chev">▸</span> ${avatar(p.id)} ${escapeHtml(p.name)}${t2.tip > 0 ? `<span class="details">${t('pozycje')} ${fmtC(t2.shares[p.id])} + ${t('napiwek')} ${fmtC(t2.tipShares[p.id])}</span>` : ''}</span><span class="amount-col"><strong>${fmtC(t2.owed[p.id])}</strong>${plnTxt}</span>`;
 
     // szczegoly: dokladna lista pozycji tej osoby
     const det = document.createElement('div');
@@ -1189,7 +1480,7 @@ function renderSettlement(tot) {
       const btn = document.createElement('button');
       btn.className = 'btn-small';
       btn.textContent = `➕ ${t('Dopisz różnicę do napiwku')} (${fmtC(diff)})`;
-      btn.title = t('Jeśli to nie napiwek, tylko pominięta pozycja — dodaj ją w sekcji 3.');
+      btn.title = t('Jeśli to nie napiwek, tylko pominięta pozycja — dodaj ją do pozycji.');
       btn.onclick = async () => {
         const newTip = Math.round(((Number(session.tip) || 0) + diff) * 100) / 100;
         try {

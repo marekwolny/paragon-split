@@ -8,7 +8,7 @@
 // mozna wgrac nowy JavaScript ZANIM wykona sie rls-hardening.sql (i odwrotnie),
 // bez okna, w ktorym aplikacja nie dziala.
 
-import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
 
 const { SUPABASE_URL, SUPABASE_ANON_KEY } = window.APP_CONFIG;
 export const db = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
@@ -55,10 +55,18 @@ export function loadSessionBundle(sid) {
   }).then(normalizeSessionBundle);
 }
 
+// Kazdy z linkiem moze zapisac dowolny tekst, wiec to, co trafia do HTML-a albo do href, sprawdzamy na wejsciu.
+const code = (c) => (/^[A-Z]{3}$/.test(c || '') ? c : 'PLN');
+const cleanSession = (s) => ({
+  ...s,
+  currency: code(s.currency),
+  receipt_urls: arr(s.receipt_urls).filter(u => typeof u === 'string' && u.startsWith(SUPABASE_URL + '/storage/v1/object/public/receipts/')),
+});
+
 function normalizeSessionBundle(b) {
   if (!b || !b.session) throw new Error('Nie znaleziono sesji');
   return {
-    session: b.session,
+    session: cleanSession(b.session),
     people: arr(b.people),
     items: arr(b.items),
     assignments: arr(b.assignments),
@@ -97,11 +105,11 @@ export function loadGroupBundle(gid) {
     return {
       group: b.group,
       people: arr(b.people),
-      sessions: arr(b.sessions),
+      sessions: arr(b.sessions).map(cleanSession),
       items: arr(b.items),
       assignments: arr(b.assignments),
       payments: arr(b.payments),
-      settlements: arr(b.settlements),
+      settlements: arr(b.settlements).map(x => ({ ...x, currency: code(x.currency) })),
       activity: arr(b.activity),
     };
   });

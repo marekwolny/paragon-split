@@ -135,3 +135,16 @@ Dzięki temu od razu widać, czy przeglądarka pokazuje nową paczkę, czy star�
 **Przy każdym deployu podbij `number` w `version.js`** (i cache `CACHE` w `sw.js`, jeśli
 zmieniały się pliki statyczne). Bez tego stopka pokaże stary numer i nie będzie po niej widać,
 że coś się zmieniło.
+
+## DeepSeek jako zapasowe AI (tylko konta administratora)
+
+1. Vercel → projekt → Settings → Environment Variables → dodaj `DEEPSEEK_API_KEY` (Production i Preview), typ Sensitive.
+2. Redeploy. Klucza nie wklejaj do repo ani do plików w tym katalogu.
+3. Na ekranie paragonu, po zalogowaniu kontem admina, jest wybór: automatycznie (Gemini, a gdy nie odpowiada — DeepSeek), tylko Gemini, tylko DeepSeek.
+
+Opcjonalnie: `DEEPSEEK_EMAILS` (lista kont, domyślnie oba konta Marka), `DEEPSEEK_MODEL` (domyślnie `deepseek-flash`).
+
+## Zabezpieczenia
+
+`security-2026-12.sql` trzeba uruchomić w Supabase → SQL Editor. Wyłącza listowanie zdjęć paragonów (nazwy folderów to identyfikatory rachunków).
+Testy podziału: `npm test`.
