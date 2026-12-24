@@ -112,18 +112,20 @@
   </section>
 
   <section class="card">
-    <h2>3. Pozycje <span class="muted small">— dotknij imienia, by przypisać</span></h2>
+    <h2>3. Pozycje</h2>
+    <div id="person-pick" class="hidden" role="group" aria-label="Osoby"></div>
+    <p id="assign-hint" class="muted small hidden"></p>
     <div id="items-list"></div>
-    <div class="row">
+    <div class="row wrap">
       <button id="btn-add-item" class="btn-small">➕ Dodaj pozycję ręcznie</button>
-      <button id="btn-all-assign" class="btn-small">👥 Wszyscy na wszystko</button>
+      <button id="btn-all-assign" class="btn-small">👥 Niczyje dla wszystkich po równo</button>
     </div>
   </section>
 
   <section class="card">
     <h2>4. Napiwek</h2>
     <div class="row">
-      <input type="number" id="tip-input" min="0" step="0.01" placeholder="0.00" inputmode="decimal"> <span id="tip-cur">zł</span>
+      <input type="text" id="tip-input" placeholder="0,00" inputmode="decimal"> <span id="tip-cur">zł</span>
     </div>
     <div class="row tip-modes">
       <button id="tip-prop" class="btn-toggle">Proporcjonalnie</button>
@@ -149,6 +151,15 @@
       <button id="btn-copy-summary" class="btn-small">📋 Kopiuj rozliczenie</button>
     </div>
   </section>
+
+  <div id="split-bar" class="hidden">
+    <div class="bar-top" aria-live="polite" aria-atomic="true"><b id="bar-me"></b><span id="bar-left"></span></div>
+    <div class="bar-hist">
+      <span id="bar-last"></span>
+      <button id="btn-undo">↶ Cofnij</button>
+      <button id="btn-redo" aria-label="Ponów">↷</button>
+    </div>
+  </div>
 
 </main>
 

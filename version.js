@@ -3,9 +3,9 @@
 // PODBIJ `number` PRZY KAZDYM DEPLOYU. Stopka pokazuje ten numer, wiec od razu widac,
 // czy przegladarka ma nowa wersje, czy stara z cache PWA.
 window.APP_VERSION = {
-  number: '2026.12.24.2',
+  number: '2026.12.24.3',
   date: '2026-12-24',
-  notes: 'lista Twoje rachunki, ilosci ulamkowe (2,5) i kwota pozycji wprost z paragonu, napiwek spojny z grupa, waluta wszedzie, retry AI, tlumaczenie pozycji, platnicy napiwku, auto-nazwa i kategoria, dostep przez RPC'
+  notes: 'nowy uklad przypisywania: osoby w kolorach, sztuki, cofanie, kilku placacych, lista Twoje rachunki, ilosci ulamkowe (2,5) i kwota pozycji wprost z paragonu, napiwek spojny z grupa, waluta wszedzie, retry AI, tlumaczenie pozycji, platnicy napiwku, auto-nazwa i kategoria, dostep przez RPC'
 };
 
 (function () {
